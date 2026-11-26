@@ -5,14 +5,13 @@
 Перевод в float [0, 1] — через `to_float`; нормализация (mean/std) живёт внутри модели,
 поэтому BN-слои и Tent видят ровно то же, что и при обучении.
 
-Архивы CIFAR-C (~2.9 ГБ каждый) скачиваются один раз и кэшируются на Drive (`paths.data`),
-дальше в каждой сессии копируются на локальный диск и распаковываются.
+Всё скачиваемое живёт на Drive (`paths.data`) и качается один раз: архивы CIFAR-C (~2.9 ГБ каждый,
+с докачкой после обрыва) и файлы torchvision (CIFAR-10/100, SVHN, MNIST, USPS — передавайте
+`root=paths.data / "torchvision"`). В каждой сессии CIFAR-C только распаковывается на локальный диск.
 """
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import tarfile
 import urllib.request
 from pathlib import Path
@@ -53,23 +52,35 @@ def to_float(x: torch.Tensor) -> torch.Tensor:
     return x.float().div_(255.0) if x.dtype == torch.uint8 else x.float()
 
 
-def download(url: str, dst: str | Path) -> Path:
+def download(url: str, dst: str | Path, chunk: int = 1 << 20) -> Path:
+    """Скачивание с прогресс-баром в ноутбуке и докачкой: недокачанный `<dst>.part` продолжается
+    с места обрыва (HTTP Range), если сервер это поддерживает — поэтому архивы качаем сразу на Drive."""
+    from tqdm.auto import tqdm
     dst = Path(dst)
     if dst.exists():
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(dst.name + ".part")
-    print(f"downloading {url} -> {dst}")
-    if shutil.which("wget"):
-        subprocess.run(["wget", "-q", "--show-progress", "-c", "-O", str(part), url], check=True)
-    else:
-        urllib.request.urlretrieve(url, part)
+    done = part.stat().st_size if part.exists() else 0
+    # User-Agent не подменяем: Zenodo отвечает 403 на «браузерный» UA, а стандартный пропускает (и умеет Range)
+    req = urllib.request.Request(url, headers={"Range": f"bytes={done}-"} if done else {})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        if done and r.status != 206:  # сервер не умеет докачку — начинаем заново
+            done = 0
+        size = int(r.headers.get("Content-Length") or 0)
+        print(f"downloading {url}\n  -> {dst}" + (f" (resume from {done / 2**20:.0f} MB)" if done else ""))
+        with open(part, "ab" if done else "wb") as f, \
+                tqdm(total=size + done or None, initial=done, unit="B", unit_scale=True, unit_divisor=1024,
+                     desc=dst.name, mininterval=1) as bar:
+            while block := r.read(chunk):
+                f.write(block)
+                bar.update(len(block))
     os.replace(part, dst)
     return dst
 
 
 def _extract(archive: Path, target_dir: Path) -> None:
-    print(f"extracting {archive.name} -> {target_dir}")
+    print(f"extracting {archive.name} -> {target_dir} (1–3 мин)")
     with tarfile.open(archive) as tf:
         try:
             tf.extractall(target_dir, filter="data")
@@ -110,25 +121,17 @@ def load_cifar(name: str, train: bool, root: str | Path) -> tuple[torch.Tensor, 
 
 
 def prepare_cifar_c(name: str, paths) -> Path:
-    """Гарантирует, что CIFAR-10-C / CIFAR-100-C распакован на локальном диске. Возвращает папку."""
+    """Гарантирует, что CIFAR-10-C / CIFAR-100-C распакован на локальном диске. Возвращает папку.
+
+    Архив (~2.9 ГБ) качается прямо на Drive (`paths.data`): один раз за всё время, с докачкой после обрыва
+    сессии. В каждой новой сессии он только распаковывается с Drive на быстрый локальный диск (1–3 мин).
+    """
     folder, url = CIFAR_C[name]
     target = Path(paths.local_data) / folder
     if (target / "labels.npy").exists():
         return target
-    local_archive = Path(paths.local_data) / f"{folder}.tar"
-    drive_archive = Path(paths.data) / f"{folder}.tar"
-    if drive_archive.exists():
-        if drive_archive.resolve() != local_archive.resolve():
-            print(f"copying {drive_archive} -> {local_archive}")
-            shutil.copy(drive_archive, local_archive)
-    else:
-        download(url, local_archive)
-        if drive_archive.resolve() != local_archive.resolve():
-            print(f"caching archive on Drive: {drive_archive}")
-            shutil.copy(local_archive, drive_archive)
-    _extract(local_archive, Path(paths.local_data))
-    if drive_archive.resolve() != local_archive.resolve():
-        local_archive.unlink()
+    archive = download(url, Path(paths.data) / f"{folder}.tar")
+    _extract(archive, Path(paths.local_data))
     return target
 
 
