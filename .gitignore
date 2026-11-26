@@ -1,0 +1,21 @@
+# локальные данные / чекпоинты / результаты (в Colab они живут на Google Drive)
+artifacts/
+data/
+checkpoints/
+*.pt
+*.pth
+*.tar
+*.npy
+
+# python / jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

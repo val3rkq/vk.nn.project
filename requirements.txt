@@ -1,0 +1,10 @@
+torch>=2.1
+torchvision>=0.16
+numpy
+pandas
+scipy
+matplotlib
+tqdm
+
+# MNIST-M для digits-эксперимента (HuggingFace Hub)
+datasets
